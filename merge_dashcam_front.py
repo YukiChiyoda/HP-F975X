@@ -10,12 +10,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections import defaultdict
 from pathlib import Path
 
 
 NAME_RE = re.compile(r"^(?:HPIM|EMER)(\d{4})\.(?:mov|mp4|m4v)$", re.I)
 VIDEO_EXTS = {".mov", ".mp4", ".m4v"}
+PRINT_LOCK = threading.Lock()
 
 
 def iso_date(value: str) -> str:
@@ -29,6 +32,13 @@ def positive_int(value: str) -> int:
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("必须是大于 0 的整数")
+    return number
+
+
+def positive_float(value: str) -> float:
+    number = float(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("必须是大于 0 的数字")
     return number
 
 
@@ -50,12 +60,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--audio-bitrate", default="32k", help="AAC 音频码率，默认 32k")
     parser.add_argument("--date", action="append", type=iso_date, help="只处理指定日期 YYYY-MM-DD，可重复")
     parser.add_argument("--jobs", type=positive_int, default=1, help="并行处理的日期数量，默认 1，建议先试 2")
+    parser.add_argument("--progress-interval", type=positive_float, default=5.0, help="进度打印间隔秒数，默认 5")
+    parser.add_argument("--no-progress", action="store_true", help="不解析 ffmpeg 进度，只显示 ffmpeg 原始输出")
     parser.add_argument("--all-videos", action="store_true", help="不限制 HPIM/EMER 文件名，读取所有视频扩展名")
     parser.add_argument("--skip-probe", action="store_true", help="不先用 ffprobe 检查，直接交给 ffmpeg")
     parser.add_argument("--decode-check", action="store_true", help="慢速完整试读每个片段，坏片段会跳过")
     parser.add_argument("--overwrite", action="store_true", help="覆盖已存在的输出文件")
     parser.add_argument("--dry-run", action="store_true", help="只打印分组和将要执行的文件，不生成视频")
     return parser.parse_args()
+
+
+def log(message: str, *, file: object = sys.stdout) -> None:
+    with PRINT_LOCK:
+        print(message, file=file, flush=True)
 
 
 def require_tool(name: str) -> str:
@@ -96,8 +113,29 @@ def probe_ok(ffprobe: str, path: Path) -> bool:
     if result.returncode == 0 and "video" in result.stdout:
         return True
     msg = result.stderr.strip() or "没有可读取的视频流"
-    print(f"跳过坏文件: {path.name} ({msg})", file=sys.stderr)
+    log(f"跳过坏文件: {path.name} ({msg})", file=sys.stderr)
     return False
+
+
+def probe_duration(ffprobe: str, path: Path) -> float | None:
+    cmd = [
+        ffprobe,
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        return None
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError:
+        return None
+    return duration if duration > 0 else None
 
 
 def decode_ok(ffmpeg: str, path: Path) -> bool:
@@ -119,7 +157,7 @@ def decode_ok(ffmpeg: str, path: Path) -> bool:
     if result.returncode == 0:
         return True
     msg = result.stderr.strip() or "解码失败"
-    print(f"跳过坏文件: {path.name} ({msg})", file=sys.stderr)
+    log(f"跳过坏文件: {path.name} ({msg})", file=sys.stderr)
     return False
 
 
@@ -189,13 +227,135 @@ def video_options(args: argparse.Namespace) -> list[str]:
 
 
 def ffmpeg_log_options(args: argparse.Namespace) -> list[str]:
+    if not args.no_progress:
+        return [
+            "-loglevel",
+            "warning",
+            "-nostats",
+            "-stats_period",
+            str(args.progress_interval),
+            "-progress",
+            "pipe:1",
+        ]
     if args.jobs > 1:
         return ["-loglevel", "warning", "-nostats"]
     return []
 
 
+def parse_ffmpeg_time(value: str) -> float | None:
+    if value == "N/A":
+        return None
+    parts = value.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        hours = int(parts[0])
+        minutes = int(parts[1])
+        seconds = float(parts[2])
+    except ValueError:
+        return None
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def parse_ffmpeg_speed(value: str) -> float | None:
+    if not value.endswith("x"):
+        return None
+    try:
+        speed = float(value[:-1])
+    except ValueError:
+        return None
+    return speed if speed > 0 else None
+
+
+def format_seconds(seconds: float | None) -> str:
+    if seconds is None:
+        return "--:--:--"
+    seconds = max(0, int(round(seconds)))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def total_duration(ffprobe: str | None, clips: list[Path]) -> float | None:
+    if ffprobe is None:
+        return None
+    total = 0.0
+    for clip in clips:
+        duration = probe_duration(ffprobe, clip)
+        if duration is None:
+            return None
+        total += duration
+    return total if total > 0 else None
+
+
+def progress_message(
+    day: str,
+    out_seconds: float,
+    total_seconds: float | None,
+    speed_text: str | None,
+    done: bool,
+) -> str:
+    if total_seconds:
+        percent = 100.0 if done else min(out_seconds / total_seconds * 100, 99.9)
+        speed = parse_ffmpeg_speed(speed_text or "")
+        eta = None if done or speed is None else (total_seconds - out_seconds) / speed
+        return (
+            f"[{day}] {percent:5.1f}%  "
+            f"{format_seconds(out_seconds)}/{format_seconds(total_seconds)}  "
+            f"speed={speed_text or '?'}  ETA {format_seconds(eta)}"
+        )
+    return f"[{day}] {format_seconds(out_seconds)}  speed={speed_text or '?'}"
+
+
+def run_ffmpeg(cmd: list[str], day: str, total_seconds: float | None, args: argparse.Namespace) -> int:
+    if args.no_progress:
+        return subprocess.run(cmd).returncode
+
+    out_seconds = 0.0
+    speed_text: str | None = None
+    last_printed = 0.0
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert process.stdout is not None
+    for raw_line in process.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        if "=" not in line:
+            log(f"[{day}] {line}", file=sys.stderr)
+            continue
+
+        key, value = line.split("=", 1)
+        if key in {"out_time_us", "out_time_ms"}:
+            try:
+                out_seconds = max(out_seconds, int(value) / 1_000_000)
+            except ValueError:
+                pass
+        elif key == "out_time":
+            parsed = parse_ffmpeg_time(value)
+            if parsed is not None:
+                out_seconds = max(out_seconds, parsed)
+        elif key == "speed":
+            speed_text = value
+        elif key == "progress":
+            now = time.monotonic()
+            done = value == "end"
+            if done or now - last_printed >= args.progress_interval:
+                log(progress_message(day, out_seconds, total_seconds, speed_text, done))
+                last_printed = now
+
+    return process.wait()
+
+
 def merge_day(
     ffmpeg: str,
+    ffprobe: str | None,
     day: str,
     clips: list[Path],
     output_dir: Path,
@@ -203,8 +363,10 @@ def merge_day(
 ) -> bool:
     output = output_dir / f"front_{day}.mp4"
     if output.exists() and not args.overwrite:
-        print(f"已存在，跳过: {output}")
+        log(f"已存在，跳过: {output}")
         return True
+
+    duration = None if args.no_progress else total_duration(ffprobe, clips)
 
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{output.stem}.",
@@ -224,6 +386,7 @@ def merge_day(
         cmd = [
             ffmpeg,
             "-hide_banner",
+            "-nostdin",
             *ffmpeg_log_options(args),
             "-y" if args.overwrite else "-n",
             "-fflags",
@@ -249,15 +412,17 @@ def merge_day(
             "+faststart",
             str(temp_output),
         ]
-        print(f"开始合并 {day}: {len(clips)} 个片段 -> {output}")
-        result = subprocess.run(cmd)
-        if result.returncode != 0:
-            print(f"合并失败: {day}", file=sys.stderr)
+        total_text = format_seconds(duration) if duration else "未知时长"
+        log(f"开始合并 {day}: {len(clips)} 个片段，约 {total_text} -> {output}")
+        returncode = run_ffmpeg(cmd, day, duration, args)
+        if returncode != 0:
+            log(f"合并失败: {day}", file=sys.stderr)
             temp_output.unlink(missing_ok=True)
             return False
         temp_output.replace(output)
         first_mtime = clips[0].stat().st_mtime
         os.utime(output, (first_mtime, first_mtime))
+        log(f"完成 {day}: {output}")
         return True
     finally:
         list_path.unlink(missing_ok=True)
@@ -274,13 +439,15 @@ def process_day(
 ) -> bool:
     if not args.skip_probe:
         assert ffprobe is not None
+        log(f"检查 {day}: {len(clips)} 个片段")
         clips = [clip for clip in clips if probe_ok(ffprobe, clip)]
     if args.decode_check:
+        log(f"完整试读 {day}: {len(clips)} 个片段")
         clips = [clip for clip in clips if decode_ok(ffmpeg, clip)]
     if not clips:
-        print(f"{day}: 没有可用片段，跳过")
+        log(f"{day}: 没有可用片段，跳过")
         return True
-    return merge_day(ffmpeg, day, clips, output_dir, args)
+    return merge_day(ffmpeg, ffprobe, day, clips, output_dir, args)
 
 
 def main() -> int:
@@ -297,10 +464,10 @@ def main() -> int:
         wanted_dates = set(args.date)
         groups = {day: clips for day, clips in groups.items() if day in wanted_dates}
         for missing_day in sorted(wanted_dates - set(groups)):
-            print(f"没有找到这一天的片段: {missing_day}", file=sys.stderr)
+            log(f"没有找到这一天的片段: {missing_day}", file=sys.stderr)
 
     if not groups:
-        print(f"没有找到可处理的视频: {input_dir}", file=sys.stderr)
+        log(f"没有找到可处理的视频: {input_dir}", file=sys.stderr)
         return 1
 
     if args.dry_run:
@@ -312,7 +479,7 @@ def main() -> int:
         return 0
 
     ffmpeg = require_tool("ffmpeg")
-    ffprobe = None if args.skip_probe else require_tool("ffprobe")
+    ffprobe = None if args.skip_probe and args.no_progress else require_tool("ffprobe")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if args.jobs == 1 or len(groups) == 1:
@@ -321,7 +488,7 @@ def main() -> int:
             ok = process_day(ffmpeg, ffprobe, day, clips, output_dir, args) and ok
     else:
         workers = min(args.jobs, len(groups))
-        print(f"并行处理 {len(groups)} 天，jobs={workers}")
+        log(f"并行处理 {len(groups)} 天，jobs={workers}")
         ok = True
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {
@@ -333,7 +500,7 @@ def main() -> int:
                 try:
                     day_ok = future.result()
                 except Exception as exc:
-                    print(f"处理失败: {day} ({exc})", file=sys.stderr)
+                    log(f"处理失败: {day} ({exc})", file=sys.stderr)
                     day_ok = False
                 ok = day_ok and ok
 

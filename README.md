@@ -84,6 +84,24 @@ python3 merge_dashcam_front.py FRONT -o merged --jobs 3
 
 并行太高可能反而变慢，因为多个 ffmpeg 进程会同时抢磁盘读取和硬件编码器。
 
+处理时脚本会默认每隔 5 秒打印一次进度：
+
+```text
+[2026-08-15]  37.2%  00:27:09/01:13:00  speed=3.1x  ETA 00:14:45
+```
+
+如果想更频繁一点：
+
+```bash
+python3 merge_dashcam_front.py FRONT -o merged --jobs 2 --progress-interval 2
+```
+
+如果想看 ffmpeg 原始输出：
+
+```bash
+python3 merge_dashcam_front.py FRONT -o merged --no-progress
+```
+
 ## 转换模式
 
 最快，只重新封装，视频不重新压缩，体积通常不会小很多：
@@ -146,6 +164,8 @@ python3 merge_dashcam_front.py FRONT -o merged --decode-check
 --dry-run                 只预览分组和排序，不生成视频
 --date YYYY-MM-DD         只处理指定日期，可重复
 --jobs N                  并行处理 N 个日期
+--progress-interval 5     进度打印间隔秒数
+--no-progress             不解析进度，显示 ffmpeg 原始输出
 --mode copy|fast|hevc|small
 --video-bitrate 5000k     fast/hevc 模式视频码率
 --audio-bitrate 32k       AAC 音频码率
