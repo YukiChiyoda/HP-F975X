@@ -148,7 +148,7 @@ python3 merge_dashcam_front.py FRONT -o merged --decode-check
 --jobs N                  并行处理 N 个日期
 --mode copy|fast|hevc|small
 --video-bitrate 5000k     fast/hevc 模式视频码率
---audio-bitrate 64k       AAC 音频码率
+--audio-bitrate 32k       AAC 音频码率
 --overwrite               覆盖已存在的输出文件
 --all-videos              不限制 HPIM/EMER 文件名，读取所有视频扩展名
 --decode-check            完整试读每个片段，坏片段会跳过

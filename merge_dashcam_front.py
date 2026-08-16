@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--crf", type=int, default=26, help="small 模式 H.264 质量，越小越清晰也越大，默认 26")
     parser.add_argument("--preset", default="medium", help="small 模式 x264 编码预设，默认 medium")
     parser.add_argument("--video-bitrate", default="5000k", help="fast/hevc 模式视频码率，默认 5000k")
-    parser.add_argument("--audio-bitrate", default="64k", help="AAC 音频码率，默认 64k")
+    parser.add_argument("--audio-bitrate", default="32k", help="AAC 音频码率，默认 32k")
     parser.add_argument("--date", action="append", type=iso_date, help="只处理指定日期 YYYY-MM-DD，可重复")
     parser.add_argument("--jobs", type=positive_int, default=1, help="并行处理的日期数量，默认 1，建议先试 2")
     parser.add_argument("--all-videos", action="store_true", help="不限制 HPIM/EMER 文件名，读取所有视频扩展名")
@@ -150,21 +150,29 @@ def video_options(args: argparse.Namespace) -> list[str]:
         return [
             "-c:v",
             "h264_videotoolbox",
+            "-allow_sw",
+            "1",
             "-b:v",
             args.video_bitrate,
             "-pix_fmt",
             "yuv420p",
+            "-color_range",
+            "tv",
         ]
     if args.mode == "hevc":
         return [
             "-c:v",
             "hevc_videotoolbox",
+            "-allow_sw",
+            "1",
             "-b:v",
             args.video_bitrate,
             "-tag:v",
             "hvc1",
             "-pix_fmt",
             "yuv420p",
+            "-color_range",
+            "tv",
         ]
     return [
         "-c:v",
@@ -175,6 +183,8 @@ def video_options(args: argparse.Namespace) -> list[str]:
         str(args.crf),
         "-pix_fmt",
         "yuv420p",
+        "-color_range",
+        "tv",
     ]
 
 
